@@ -1,0 +1,22 @@
+# Meshtastic Python API
+meshtastic>=2.2.0
+
+# Pub-Sub messaging
+pypubsub>=4.0.3
+
+# Serial communication
+pyserial>=3.5
+
+# Data handling
+numpy>=1.24.0
+pandas>=2.0.0
+
+# For future visualization (optional)
+matplotlib>=3.7.0
+
+# Testing
+pytest>=7.4.0
+
+# Code quality
+pylint>=2.17.0
+autopep8>=2.0.0
