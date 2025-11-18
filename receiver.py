@@ -47,11 +47,15 @@ class SensorDataReceiver:
             writer.writerow([
                 'timestamp',
                 'sender_id',
+                'sensor_id',
                 'temperature',
                 'ph',
                 'turbidity',
                 'dissolved_oxygen',
                 'conductivity',
+                'humidity',
+                'distance',
+                'value2',
                 'snr',
                 'rssi',
                 'raw_payload'
@@ -66,13 +70,10 @@ class SensorDataReceiver:
             interface: The interface that received it
         """
         print("\n" + "="*50)
-        print(f" PACKET RECEIVED at {datetime.now().strftime('%H:%M:%S')}")
+        print(f"PACKET RECEIVED at {datetime.now().strftime('%H:%M:%S')}")
         print("="*50)
         
         try:
-            # Print raw packet for debugging
-            print(f"Raw packet: {packet}")
-            
             # Extract basic packet info
             sender = packet.get('fromId', 'Unknown')
             snr = packet.get('rxSnr', 0)
@@ -82,35 +83,48 @@ class SensorDataReceiver:
             print(f"SNR: {snr} dB")
             print(f"RSSI: {rssi} dBm")
             
-            # Check if packet has decoded data
-            if 'decoded' in packet:
-                decoded = packet['decoded']
-                
-                # Check for text message
-                if decoded.get('portnum') == 'TEXT_MESSAGE_APP':
-                    payload = decoded.get('text', '')
-                    print(f"\n Text Message: {payload}")
-                    
-                    # Try to parse as JSON sensor data
-                    sensor_values = self._parse_sensor_data(payload)
-                    
-                    if sensor_values:
-                        self._display_sensor_data(sensor_values)
-                        self._save_data_point(sender, sensor_values, snr, rssi, payload)
-                
-                # Check for binary data
-                elif 'payload' in decoded:
-                    payload = decoded['payload']
-                    print(f"\n Binary payload: {payload}")
-                    
-                    # You may need to decode binary format based on Frederick's implementation
-                    # For now, store as-is
-                    self._save_data_point(sender, {}, snr, rssi, str(payload))
+            # FILTER: Only process decoded packets
+            if 'decoded' not in packet:
+                print("\nSkipping: Non-decoded packet (likely system telemetry)")
+                print("Waiting for TEXT messages with sensor data...")
+                return
+            
+            decoded = packet['decoded']
+            
+            # FILTER: Only process TEXT_MESSAGE_APP packets
+            portnum = decoded.get('portnum', 'Unknown')
+            if portnum != 'TEXT_MESSAGE_APP':
+                print(f"\nSkipping: Packet type '{portnum}'")
+                print("This is a Meshtastic system message, not sensor data")
+                print("Waiting for TEXT_MESSAGE_APP packets...")
+                return
+            
+            # Check for text message
+            if 'text' not in decoded:
+                print("\nSkipping: No text content in packet")
+                return
+            
+            payload = decoded.get('text', '')
+            print(f"\nTEXT MESSAGE RECEIVED:")
+            print(f"Content: {payload}")
+            
+            # Try to parse as sensor data
+            sensor_values = self._parse_sensor_data(payload)
+            
+            if sensor_values:
+                self._display_sensor_data(sensor_values)
+                self._save_data_point(sender, sensor_values, snr, rssi, payload)
+            else:
+                print("\nCould not parse as sensor data")
+                print("Supported formats:")
+                print('  JSON: {"temperature": 20.5, "ph": 7.2, ...}')
+                print("  CSV: 20.5,7.2,15.3,8.5,250.0")
+                print("  SENS: SENS:0,20.08,26.24,98.44")
             
             print("="*50 + "\n")
             
         except Exception as e:
-            print(f"❌ Error processing packet: {e}")
+            print(f"Error processing packet: {e}")
             import traceback
             traceback.print_exc()
     
@@ -124,42 +138,93 @@ class SensorDataReceiver:
         Returns:
             Dictionary of sensor values or None if parsing fails
         """
+        # Try parsing as JSON
         try:
-            # Try parsing as JSON
             data = json.loads(payload)
-            return data
+            # Verify it has sensor fields
+            if 'temperature' in data or 'ph' in data:
+                return data
         except json.JSONDecodeError:
-            # Try parsing as comma-separated values
+            pass
+        
+        # Try parsing "SENS:" format (e.g., "SENS:0,21.83,23.93,98.44")
+        if payload.startswith('SENS:'):
             try:
-                parts = payload.split(',')
-                if len(parts) >= 5:
-                    return {
-                        'temperature': float(parts[0]),
-                        'ph': float(parts[1]),
-                        'turbidity': float(parts[2]),
-                        'dissolved_oxygen': float(parts[3]),
-                        'conductivity': float(parts[4])
+                # Remove "SENS:" prefix and split
+                parts = payload[5:].split(',')
+                if len(parts) >= 2:
+                    # Parse all available values
+                    result = {
+                        'format': 'SENS'
                     }
-            except (ValueError, IndexError):
+                    
+                    # First value is sensor ID
+                    if len(parts) >= 1:
+                        try:
+                            result['sensor_id'] = int(parts[0])
+                        except ValueError:
+                            result['sensor_id'] = parts[0]
+                    
+                    # Second value is temperature
+                    if len(parts) >= 2:
+                        result['temperature'] = float(parts[1])
+                    
+                    # Third value is humidity
+                    if len(parts) >= 3:
+                        result['humidity'] = float(parts[2])
+                    
+                    # Fourth value is distance
+                    if len(parts) >= 4:
+                        result['distance'] = float(parts[3])
+                    
+                    return result
+            except (ValueError, IndexError) as e:
+                print(f"Error parsing SENS format: {e}")
                 pass
+        
+        # Try parsing as comma-separated values (5 values for water quality)
+        try:
+            parts = payload.split(',')
+            if len(parts) >= 5:
+                return {
+                    'format': 'CSV',
+                    'temperature': float(parts[0]),
+                    'ph': float(parts[1]),
+                    'turbidity': float(parts[2]),
+                    'dissolved_oxygen': float(parts[3]),
+                    'conductivity': float(parts[4])
+                }
+        except (ValueError, IndexError):
+            pass
         
         return None
     
     def _display_sensor_data(self, data):
         """Display sensor data in a formatted way"""
-        print("\n🌊 SENSOR READINGS:")
+        print("\nSENSOR READINGS:")
         print("-" * 40)
         
+        # Display format type if present
+        if 'format' in data:
+            print(f"  Format: {data['format']}")
+        
+        # Display all available sensor values
+        if 'sensor_id' in data:
+            print(f"  Sensor ID: {data['sensor_id']}")
         if 'temperature' in data:
-            print(f"    Temperature: {data['temperature']:.2f} °C")
+            print(f"  Temperature: {data['temperature']:.2f} C")
+        if 'humidity' in data:
+            print(f"  Humidity: {data['humidity']:.2f} %")
+        if 'distance' in data:
+            print(f"  Distance: {data['distance']:.2f} cm")
         if 'ph' in data:
-            print(f"    pH: {data['ph']:.2f}")
+            print(f"  pH: {data['ph']:.2f}")
         if 'turbidity' in data:
-            print(f"   Turbidity: {data['turbidity']:.2f} NTU")
+            print(f"  Turbidity: {data['turbidity']:.2f} NTU")
         if 'dissolved_oxygen' in data:
-            print(f"   Dissolved O₂: {data['dissolved_oxygen']:.2f} mg/L")
+            print(f"  Dissolved O2: {data['dissolved_oxygen']:.2f} mg/L")
         if 'conductivity' in data:
-            print(f"   Conductivity: {data['conductivity']:.2f} µS/cm")
+            print(f"  Conductivity: {data['conductivity']:.2f} uS/cm")
         
         print("-" * 40)
     
@@ -182,25 +247,33 @@ class SensorDataReceiver:
                 writer.writerow([
                     data_point['timestamp'],
                     sender,
+                    sensor_values.get('sensor_id', ''),
                     sensor_values.get('temperature', ''),
                     sensor_values.get('ph', ''),
                     sensor_values.get('turbidity', ''),
                     sensor_values.get('dissolved_oxygen', ''),
                     sensor_values.get('conductivity', ''),
+                    sensor_values.get('humidity', ''),
+                    sensor_values.get('distance', ''),
+                    '',  # value2 (empty for now)
                     snr,
                     rssi,
                     raw_payload
                 ])
             
-            print(f"✅ Data saved to {self.csv_file}")
+            print(f"\nData saved to {self.csv_file}")
     
     def on_connection(self, interface, topic=pub.AUTO_TOPIC):
         """Callback when connection to T-Beam is established"""
-        print("\n" + "🎉" * 25)
-        print("✅ CONNECTED TO T-BEAM RECEIVER!")
-        print("🎉" * 25 + "\n")
-        print("Listening for sensor data from buoy...")
-        print("Press Ctrl+C to stop\n")
+        print("\n" + "="*50)
+        print("CONNECTED TO T-BEAM RECEIVER!")
+        print("="*50)
+        print("\nListening for sensor data from buoy...")
+        print("\nSupported formats:")
+        print('  JSON: {"temperature": 20.5, "ph": 7.2, "turbidity": 15.3, "dissolved_oxygen": 8.5, "conductivity": 250.0}')
+        print("  CSV: 20.5,7.2,15.3,8.5,250.0")
+        print("  SENS: SENS:0,20.08,26.24,98.44")
+        print("\nPress Ctrl+C to stop\n")
     
     def start_listening(self):
         """Start listening for messages from T-Beam"""
@@ -209,11 +282,11 @@ class SensorDataReceiver:
             pub.subscribe(self.on_receive, "meshtastic.receive")
             pub.subscribe(self.on_connection, "meshtastic.connection.established")
             
-            print("🔍 Connecting to T-Beam...")
+            print("Connecting to T-Beam...")
             if self.port:
-                print(f"   Using port: {self.port}")
+                print(f"Using port: {self.port}")
             else:
-                print("   Auto-detecting port...")
+                print("Auto-detecting port...")
             
             # Connect to T-Beam
             self.interface = meshtastic.serial_interface.SerialInterface(
@@ -221,16 +294,16 @@ class SensorDataReceiver:
             )
             
             # Keep program running
-            print("\n⏳ Waiting for data...")
+            print("\nWaiting for data...")
             while True:
                 import time
                 time.sleep(1)
                 
         except KeyboardInterrupt:
-            print("\n\n🛑 Stopping receiver...")
+            print("\n\nStopping receiver...")
             self.stop()
         except Exception as e:
-            print(f"\n❌ Error: {e}")
+            print(f"\nError: {e}")
             import traceback
             traceback.print_exc()
             self.stop()
@@ -240,11 +313,11 @@ class SensorDataReceiver:
         if self.interface:
             self.interface.close()
         
-        print(f"\n Session Summary:")
-        print(f"   Total packets received: {len(self.sensor_data)}")
+        print(f"\nSession Summary:")
+        print(f"Total packets received: {len(self.sensor_data)}")
         if self.save_data:
-            print(f"   Data saved to: {self.csv_file}")
-        print("\nGoodbye! 👋\n")
+            print(f"Data saved to: {self.csv_file}")
+        print("\nGoodbye!\n")
     
     def get_latest_data(self):
         """Get the most recent sensor data"""
@@ -261,12 +334,12 @@ def list_ports():
     """List all available serial ports"""
     import serial.tools.list_ports
     
-    print("\n Available Serial Ports:")
+    print("\nAvailable Serial Ports:")
     print("-" * 50)
     
     ports = serial.tools.list_ports.comports()
     if not ports:
-        print("   No ports found!")
+        print("No ports found!")
         return
     
     for i, port in enumerate(ports, 1):
@@ -283,7 +356,7 @@ def main():
     )
     parser.add_argument(
         '--port',
-        help='Serial port for T-Beam (e.g., COM3, /dev/ttyUSB0)',
+        help='Serial port for T-Beam (e.g., /dev/cu.usbserial-58971201781)',
         default=None
     )
     parser.add_argument(
